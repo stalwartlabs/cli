@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file. This project adheres to [Semantic Versioning](http://semver.org/).
 
-## [2.0.1] - Unreleased
+## [2.0.1] - 2026-11-29
 
 ### Changed
 - Map values use the value format their key declares in the schema: the maximum disk space quota is shown with units in `get`, `query` and the TUI, and edited with the size editor in the TUI.
