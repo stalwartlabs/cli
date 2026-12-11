@@ -12,6 +12,7 @@ use crate::input::InputError;
 use crate::schema::ResolveError;
 use reqwest::StatusCode;
 use reqwest::header::InvalidHeaderValue;
+use std::fmt;
 
 mod command;
 
@@ -48,8 +49,8 @@ pub enum Error {
     SessionExpired,
     #[error(transparent)]
     Auth(#[from] AuthError),
-    #[error("server returned HTTP {0}")]
-    HttpStatus(u16),
+    #[error("server returned HTTP {0}{1}")]
+    HttpStatus(u16, ResponseDetail),
     #[error("unexpected server response: {0}")]
     UnexpectedResponse(String),
 
@@ -128,7 +129,34 @@ impl From<StatusCode> for Error {
             StatusCode::NOT_FOUND => Error::NotFound,
             StatusCode::TOO_MANY_REQUESTS => Error::RateLimited,
             StatusCode::PAYMENT_REQUIRED => Error::MfaRequired,
-            other => Error::HttpStatus(other.as_u16()),
+            other => Error::HttpStatus(other.as_u16(), ResponseDetail::Empty),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ResponseDetail {
+    Empty,
+    Problem {
+        type_: String,
+        detail: Option<String>,
+    },
+    Body(String),
+}
+
+impl fmt::Display for ResponseDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ResponseDetail::Empty => Ok(()),
+            ResponseDetail::Problem {
+                type_,
+                detail: Some(detail),
+            } => write!(f, ": {type_}: {detail}"),
+            ResponseDetail::Problem {
+                type_,
+                detail: None,
+            } => write!(f, ": {type_}"),
+            ResponseDetail::Body(snippet) => write!(f, ": body {snippet}"),
         }
     }
 }

@@ -6,7 +6,7 @@
 
 use crate::error::{Error, Result};
 use crate::jmap::cache::{SchemaCache, hash_b64};
-use crate::jmap::http::{HttpClient, header_str};
+use crate::jmap::http::{HttpClient, failure, header_str};
 use crate::schema::Schema;
 use flate2::read::GzDecoder;
 use reqwest::blocking::Response;
@@ -89,7 +89,7 @@ fn fetch_fresh(http: &HttpClient, cache: &SchemaCache) -> Result<Schema> {
         cache.write(&hash, &decoded)?;
         Ok(schema)
     } else {
-        Err(status.into())
+        Err(failure(resp))
     }
 }
 
@@ -171,7 +171,7 @@ fn gunzip(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn snippet(bytes: &[u8], max_bytes: usize) -> String {
+pub(crate) fn snippet(bytes: &[u8], max_bytes: usize) -> String {
     let truncated = bytes.get(..max_bytes).unwrap_or(bytes);
     let lossy = String::from_utf8_lossy(truncated);
     let mut out = String::with_capacity(lossy.len() + 4);

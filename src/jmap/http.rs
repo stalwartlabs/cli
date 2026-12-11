@@ -4,8 +4,9 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ResponseDetail, Result};
 use crate::jmap::credential::Credential;
+use crate::jmap::schema_fetch::snippet;
 use bytes::Bytes;
 use log::{Level, debug, log_enabled};
 use reqwest::blocking::{Client, RequestBuilder, Response};
@@ -14,6 +15,8 @@ use reqwest::header::{
 };
 use reqwest::redirect::Policy;
 use reqwest::{Method, StatusCode};
+use serde::Deserialize;
+use std::io::Read;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
@@ -24,6 +27,8 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 const JSON: &str = "application/json";
 const FORM: &str = "application/x-www-form-urlencoded";
 const EVENT_STREAM: &str = "text/event-stream";
+const ERROR_BODY_MAX_BYTES: u64 = 4096;
+const ERROR_SNIPPET_MAX_BYTES: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TlsVerify {
@@ -256,12 +261,49 @@ pub fn is_absolute(endpoint: &str) -> bool {
     endpoint.starts_with("https://") || endpoint.starts_with("http://")
 }
 
+#[derive(Deserialize)]
+struct ProblemDetails {
+    #[serde(rename = "type")]
+    type_: String,
+    title: Option<String>,
+    detail: Option<String>,
+}
+
 pub fn success(resp: Response) -> Result<Response> {
-    let status = resp.status();
-    if status.is_success() {
+    if resp.status().is_success() {
         Ok(resp)
     } else {
-        Err(status.into())
+        Err(failure(resp))
+    }
+}
+
+#[cold]
+pub fn failure(resp: Response) -> Error {
+    match Error::from(resp.status()) {
+        Error::HttpStatus(code, _) => Error::HttpStatus(code, response_detail(resp)),
+        mapped => mapped,
+    }
+}
+
+fn response_detail(resp: Response) -> ResponseDetail {
+    let mut body = Vec::new();
+    if resp
+        .take(ERROR_BODY_MAX_BYTES)
+        .read_to_end(&mut body)
+        .is_err()
+    {
+        return ResponseDetail::Empty;
+    }
+    let body = body.trim_ascii();
+    if body.is_empty() {
+        return ResponseDetail::Empty;
+    }
+    match serde_json::from_slice::<ProblemDetails>(body) {
+        Ok(problem) => ResponseDetail::Problem {
+            type_: problem.type_,
+            detail: problem.detail.or(problem.title),
+        },
+        Err(_) => ResponseDetail::Body(snippet(body, ERROR_SNIPPET_MAX_BYTES)),
     }
 }
 
