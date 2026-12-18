@@ -2,7 +2,7 @@
 name = "stalwart-cli"
 description = "Stalwart CLI"
 version = "2.0.2"
-authors = ["Stalwart Labs LLC <hello@stalw.art>"]
+authors = ["Stalwart Labs <hello@stalw.art>"]
 license = "AGPL-3.0-only OR LicenseRef-SEL"
 repository = "https://github.com/stalwartlabs/cli"
 homepage = "https://github.com/stalwartlabs/cli"

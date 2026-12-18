@@ -62,7 +62,7 @@
         Id='*'
         Name='stalwart-cli'
         UpgradeCode='A23CF3C0-DD43-4575-9794-DD1EC6051C6F'
-        Manufacturer='Stalwart Labs LLC'
+        Manufacturer='Stalwart Labs'
         Language='1033'
         Codepage='1252'
         Version='$(var.Version)'>
@@ -70,7 +70,7 @@
         <Package Id='*'
             Keywords='Installer'
             Description='Stalwart CLI'
-            Manufacturer='Stalwart Labs LLC'
+            Manufacturer='Stalwart Labs'
             InstallerVersion='450'
             Languages='1033'
             Compressed='yes'
