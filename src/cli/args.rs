@@ -47,7 +47,7 @@ pub struct GlobalArgs {
     )]
     pub api_key: Option<String>,
 
-    /// Login method when no API key or user is given (default: stored session, else device flow when the server supports it; the CLI needs a terminal on stderr)
+    /// Login method when no API key or user is given (default: stored session, else OAuth sign-in when the server supports it; the CLI needs a terminal on stderr)
     #[arg(long, global = true, env = "STALWART_AUTH", value_enum)]
     pub auth: Option<AuthMethod>,
 
@@ -70,7 +70,9 @@ pub struct GlobalArgs {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, ValueEnum)]
 pub enum AuthMethod {
+    /// OAuth sign-in: in the browser with the CLI's own client, with a device code for --client-id and external identity providers
     Device,
+    /// HTTP Basic with --user and a password
     Basic,
 }
 

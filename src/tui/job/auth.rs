@@ -5,15 +5,17 @@
  */
 
 use crate::auth::AuthError;
+use crate::auth::code::{CodeFlow, Interrupt};
 use crate::auth::device::{DeviceFlow, Poll};
 use crate::auth::discover::{Discovery, IdpMetadata};
-use crate::auth::login::{self, AuthPreference, BasicReason, DevicePlan, LoginStep};
+use crate::auth::login::{self, AuthPreference, BasicReason, Flow, LoginStep, OAuthPlan};
 use crate::auth::store::{StoredSession, TokenStore};
-use crate::auth::token;
+use crate::auth::token::{self, TokenSet};
 use crate::error::{Error, Result};
 use crate::jmap::http::{HttpClient, TlsVerify};
 use crate::tui::exec::{Cancel, JobCx};
 use std::path::PathBuf;
+use std::sync::mpsc::Receiver;
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -38,16 +40,24 @@ pub enum AuthJob {
         pref: AuthPreference,
         client_id: Option<String>,
     },
-    DeviceStart {
+    Start {
         target: AuthTarget,
-        plan: Box<DevicePlan>,
+        plan: Box<OAuthPlan>,
     },
     DeviceWait {
         target: AuthTarget,
-        plan: Box<DevicePlan>,
+        plan: Box<OAuthPlan>,
         flow: Box<DeviceFlow>,
         account: String,
         cancel: Cancel,
+    },
+    CodeWait {
+        target: AuthTarget,
+        plan: Box<OAuthPlan>,
+        flow: Box<CodeFlow>,
+        account: String,
+        cancel: Cancel,
+        pasted: Receiver<String>,
     },
     Revoke {
         target: AuthTarget,
@@ -58,14 +68,14 @@ pub enum AuthJob {
 pub enum Planned {
     Nothing,
     Stored(Box<StoredSession>),
-    Device(Box<DevicePlan>),
+    OAuth(Box<OAuthPlan>),
     Basic(BasicReason),
 }
 
 pub enum AuthOutput {
     Planned(Result<Planned, Box<Error>>),
-    DeviceStarted(Result<(Box<DevicePlan>, Box<DeviceFlow>), Box<Error>>),
-    DeviceDone(Result<Option<Box<StoredSession>>, Box<Error>>),
+    Started(Result<(Box<OAuthPlan>, Flow), Box<Error>>),
+    SignedIn(Result<Option<Box<StoredSession>>, Box<Error>>),
     Revoked(Result<(), Box<Error>>),
 }
 
@@ -73,8 +83,8 @@ impl AuthOutput {
     pub fn error(&self) -> Option<&Error> {
         match self {
             AuthOutput::Planned(result) => result.as_ref().err(),
-            AuthOutput::DeviceStarted(result) => result.as_ref().err(),
-            AuthOutput::DeviceDone(result) => result.as_ref().err(),
+            AuthOutput::Started(result) => result.as_ref().err(),
+            AuthOutput::SignedIn(result) => result.as_ref().err(),
             AuthOutput::Revoked(result) => result.as_ref().err(),
         }
         .map(AsRef::as_ref)
@@ -108,11 +118,11 @@ impl AuthJob {
             } => AuthOutput::Planned(
                 plan(&target, account.as_deref(), pref, client_id.as_deref()).map_err(Box::new),
             ),
-            AuthJob::DeviceStart { target, mut plan } => AuthOutput::DeviceStarted(
+            AuthJob::Start { target, mut plan } => AuthOutput::Started(
                 target
                     .http()
                     .and_then(|http| plan.begin(&http, target.store().as_ref()))
-                    .map(|flow| (plan, Box::new(flow)))
+                    .map(|flow| (plan, flow))
                     .map_err(Box::new),
             ),
             AuthJob::DeviceWait {
@@ -121,9 +131,21 @@ impl AuthJob {
                 flow,
                 account,
                 cancel,
-            } => AuthOutput::DeviceDone(
-                wait(&target, &plan, *flow, &account, &cancel)
-                    .map(|s| s.map(Box::new))
+            } => AuthOutput::SignedIn(
+                device_wait(&target, *flow, &cancel)
+                    .and_then(|granted| signed_in(&target, &plan, granted, &account))
+                    .map_err(Box::new),
+            ),
+            AuthJob::CodeWait {
+                target,
+                plan,
+                flow,
+                account,
+                cancel,
+                pasted,
+            } => AuthOutput::SignedIn(
+                code_wait(&target, *flow, &cancel, &pasted)
+                    .and_then(|granted| signed_in(&target, &plan, granted, &account))
                     .map_err(Box::new),
             ),
             AuthJob::Revoke { target, session } => {
@@ -176,19 +198,17 @@ fn plan(
         step => step,
     };
     Ok(match step {
-        LoginStep::Device(plan) => Planned::Device(Box::new(plan)),
+        LoginStep::OAuth(plan) => Planned::OAuth(Box::new(plan)),
         LoginStep::Basic { reason } => Planned::Basic(reason),
         LoginStep::External { .. } => Planned::Basic(BasicReason::NoDeviceSupport),
     })
 }
 
-fn wait(
+fn device_wait(
     target: &AuthTarget,
-    plan: &DevicePlan,
     mut flow: DeviceFlow,
-    account: &str,
     cancel: &Cancel,
-) -> Result<Option<StoredSession>> {
+) -> Result<Option<(String, TokenSet)>> {
     let http = target.http()?;
     loop {
         if !sleep(flow.interval(), cancel) {
@@ -199,24 +219,48 @@ fn wait(
         }
         match flow.poll(&http)? {
             Poll::Pending | Poll::SlowDown => {}
-            Poll::Granted(tokens) => {
-                let mut session = plan.session(
-                    &target.url,
-                    account,
-                    flow.client_id(),
-                    tokens,
-                    SystemTime::now(),
-                );
-                login::resolve_account(&mut session, &target.url, target.tls)?;
-                if let Some(store) = target.store() {
-                    store.save(&session)?;
-                }
-                return Ok(Some(session));
-            }
+            Poll::Granted(tokens) => return Ok(Some((flow.client_id().to_string(), tokens))),
             Poll::Denied => return Err(AuthError::AccessDenied.into()),
             Poll::Expired => return Err(AuthError::Expired.into()),
         }
     }
+}
+
+fn code_wait(
+    target: &AuthTarget,
+    flow: CodeFlow,
+    cancel: &Cancel,
+    pasted: &Receiver<String>,
+) -> Result<Option<(String, TokenSet)>> {
+    let http = target.http()?;
+    let client_id = flow.client_id().to_string();
+    let tokens = flow.wait(&http, || {
+        if cancel.is_cancelled() {
+            Interrupt::Cancel
+        } else {
+            pasted
+                .try_recv()
+                .map_or(Interrupt::Nothing, Interrupt::Pasted)
+        }
+    })?;
+    Ok(tokens.map(|tokens| (client_id, tokens)))
+}
+
+fn signed_in(
+    target: &AuthTarget,
+    plan: &OAuthPlan,
+    granted: Option<(String, TokenSet)>,
+    account: &str,
+) -> Result<Option<Box<StoredSession>>> {
+    let Some((client_id, tokens)) = granted else {
+        return Ok(None);
+    };
+    let mut session = plan.session(&target.url, account, &client_id, tokens, SystemTime::now());
+    login::resolve_account(&mut session, &target.url, target.tls)?;
+    if let Some(store) = target.store() {
+        store.save(&session)?;
+    }
+    Ok(Some(Box::new(session)))
 }
 
 fn sleep(total: Duration, cancel: &Cancel) -> bool {

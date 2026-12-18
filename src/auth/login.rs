@@ -4,9 +4,10 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+use crate::auth::code::{CodeEndpoints, CodeFlow};
 use crate::auth::device::DeviceFlow;
 use crate::auth::discover::{DeviceEndpoints, Discovery, DiscoveryKind, Metadata};
-use crate::auth::register::{CLIENT_NAME, register_device_client};
+use crate::auth::register::{CLIENT_NAME, register_client};
 use crate::auth::store::{CachedClient, LoginMethod, StoredSession, TokenStore, unix_secs};
 use crate::auth::token::TokenSet;
 use crate::auth::{AuthError, FULL_SCOPE, STALWART_SCOPE};
@@ -65,18 +66,29 @@ pub enum ClientSource {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DevicePlan {
-    pub method: LoginMethod,
+pub enum Grant {
+    Device(DeviceEndpoints),
+    Code(CodeEndpoints),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OAuthPlan {
+    pub grant: Grant,
     pub issuer: Option<String>,
-    pub endpoints: DeviceEndpoints,
     pub client: ClientSource,
     pub scope: String,
     pub resource: Option<String>,
 }
 
+#[derive(Debug)]
+pub enum Flow {
+    Device(Box<DeviceFlow>),
+    Code(Box<CodeFlow>),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginStep {
-    Device(DevicePlan),
+    OAuth(OAuthPlan),
     External {
         issuer: String,
         client_id: String,
@@ -131,12 +143,14 @@ pub fn plan(
             basic(BasicReason::Recovery, AuthError::NoDeviceEndpoint.into())
         }
         DiscoveryKind::Internal => {
-            let Some(endpoints) = metadata.device_endpoints() else {
+            let code = metadata.code_endpoints();
+            let device = metadata.device_endpoints();
+            if code.is_none() && device.is_none() {
                 return basic(
                     BasicReason::NoDeviceSupport,
                     AuthError::NoDeviceEndpoint.into(),
                 );
-            };
+            }
             let client = match (client_id, &metadata.registration_endpoint) {
                 (Some(id), _) => ClientSource::Configured(id.to_string()),
                 (None, Some(endpoint)) => match cached_client(endpoint) {
@@ -152,10 +166,21 @@ pub fn plan(
                     return basic(BasicReason::NoClientId, AuthError::MissingClientId.into());
                 }
             };
-            Ok(LoginStep::Device(DevicePlan {
-                method: LoginMethod::Device,
+            let grant = match (code, device) {
+                (Some(code), _) if !matches!(client, ClientSource::Configured(_)) => {
+                    Grant::Code(code)
+                }
+                (_, Some(device)) => Grant::Device(device),
+                _ => {
+                    return basic(
+                        BasicReason::NoDeviceSupport,
+                        AuthError::NoDeviceEndpoint.into(),
+                    );
+                }
+            };
+            Ok(LoginStep::OAuth(OAuthPlan {
+                grant,
                 issuer: None,
-                endpoints,
                 client,
                 scope: STALWART_SCOPE.to_string(),
                 resource: None,
@@ -187,10 +212,9 @@ pub fn external_plan(
     pref: AuthPreference,
 ) -> Result<LoginStep> {
     match idp.device_endpoints() {
-        Some(endpoints) => Ok(LoginStep::Device(DevicePlan {
-            method: LoginMethod::ExternalDevice,
+        Some(endpoints) => Ok(LoginStep::OAuth(OAuthPlan {
+            grant: Grant::Device(endpoints),
             issuer: Some(issuer),
-            endpoints,
             client: ClientSource::Configured(client_id),
             scope,
             resource,
@@ -226,7 +250,40 @@ fn external_resource(metadata: &Metadata, server_url: &str) -> Option<String> {
         .then_some(origin)
 }
 
-impl DevicePlan {
+impl Grant {
+    fn token_endpoint(&self) -> &str {
+        match self {
+            Grant::Device(endpoints) => &endpoints.token,
+            Grant::Code(endpoints) => &endpoints.token,
+        }
+    }
+
+    fn revocation_endpoint(&self) -> Option<&String> {
+        match self {
+            Grant::Device(endpoints) => endpoints.revocation.as_ref(),
+            Grant::Code(endpoints) => endpoints.revocation.as_ref(),
+        }
+    }
+}
+
+impl Flow {
+    pub fn client_id(&self) -> &str {
+        match self {
+            Flow::Device(flow) => flow.client_id(),
+            Flow::Code(flow) => flow.client_id(),
+        }
+    }
+}
+
+impl OAuthPlan {
+    pub fn method(&self) -> LoginMethod {
+        match (&self.grant, &self.issuer) {
+            (Grant::Code(_), _) => LoginMethod::AuthorizationCode,
+            (Grant::Device(_), None) => LoginMethod::Device,
+            (Grant::Device(_), Some(_)) => LoginMethod::ExternalDevice,
+        }
+    }
+
     pub fn client_id(&self, http: &HttpClient, store: Option<&TokenStore>) -> Result<String> {
         match &self.client {
             ClientSource::Configured(client_id) | ClientSource::Cached { client_id, .. } => {
@@ -235,7 +292,7 @@ impl DevicePlan {
             ClientSource::Dynamic {
                 registration_endpoint,
             } => {
-                let client_id = register_device_client(http, registration_endpoint, CLIENT_NAME)?;
+                let client_id = register_client(http, registration_endpoint, CLIENT_NAME)?;
                 if let Some(store) = store {
                     store.save_client(&CachedClient {
                         registration_endpoint: registration_endpoint.clone(),
@@ -247,7 +304,7 @@ impl DevicePlan {
         }
     }
 
-    pub fn begin(&mut self, http: &HttpClient, store: Option<&TokenStore>) -> Result<DeviceFlow> {
+    pub fn begin(&mut self, http: &HttpClient, store: Option<&TokenStore>) -> Result<Flow> {
         let client_id = self.client_id(http, store)?;
         match self.start(http, &client_id) {
             Err(Error::Auth(AuthError::InvalidClient)) => {
@@ -271,14 +328,18 @@ impl DevicePlan {
         }
     }
 
-    pub fn start(&self, http: &HttpClient, client_id: &str) -> Result<DeviceFlow> {
-        DeviceFlow::start(
-            http,
-            self.endpoints.clone(),
-            client_id,
-            &self.scope,
-            self.resource.as_deref(),
-        )
+    pub fn start(&self, http: &HttpClient, client_id: &str) -> Result<Flow> {
+        let resource = self.resource.as_deref();
+        match &self.grant {
+            Grant::Device(endpoints) => {
+                DeviceFlow::start(http, endpoints.clone(), client_id, &self.scope, resource)
+                    .map(|flow| Flow::Device(Box::new(flow)))
+            }
+            Grant::Code(endpoints) => {
+                CodeFlow::start(http, endpoints.clone(), client_id, &self.scope, resource)
+                    .map(|flow| Flow::Code(Box::new(flow)))
+            }
+        }
     }
 
     pub fn session(
@@ -298,10 +359,10 @@ impl DevicePlan {
         StoredSession {
             server: normalise_url(server_url),
             account,
-            method: self.method,
+            method: self.method(),
             issuer: self.issuer.clone(),
-            token_endpoint: self.endpoints.token.clone(),
-            revocation_endpoint: self.endpoints.revocation.clone(),
+            token_endpoint: self.grant.token_endpoint().to_string(),
+            revocation_endpoint: self.grant.revocation_endpoint().cloned(),
             client_id: client_id.to_string(),
             scope: tokens.scope.unwrap_or_else(|| self.scope.clone()),
             resource: self.resource.clone(),

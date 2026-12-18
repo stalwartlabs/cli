@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use super::{DeviceView, Field, Stage, State, Step, context};
+use super::{BrowserView, DeviceView, Field, Stage, State, Step, context};
 use crate::auth::login::BasicReason;
 use crate::tui::session::host;
 use crate::tui::theme::{Palette, Theme};
@@ -17,7 +17,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{LineGauge, Paragraph, Wrap};
 use std::fmt::Write;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tui_big_text::{BigText, PixelSize};
 
 const LARGE_LOGO: &str = include_str!("../../../cli/logo/large.ans");
@@ -31,6 +31,10 @@ const INPUT_WIDTH: u16 = 52;
 const CLI_HINT: &str = "Run stalwart-cli --help for the command-line interface.";
 const PHISHING: &str =
     "Only approve a code shown by this terminal. Never approve a code someone sent you.";
+const BROWSER_HINT: &str =
+    "  Sign in in the browser window that opened; o opens it again, c copies the link:";
+const PASTE_HINT: &str =
+    "If the browser runs elsewhere, paste the address it shows after sign-in (http://127.0.0.1:…).";
 const SECONDS_PER_MINUTE: u64 = 60;
 
 fn logo_lines(ans: &str, theme: &Theme) -> Vec<Line<'static>> {
@@ -133,6 +137,7 @@ pub fn render(state: &mut State, frame: &mut Frame, theme: &Theme, flash: &Flash
     let now = Instant::now();
     match &state.stage {
         Stage::Device(view) => render_device(state, view, frame, inner, theme, tick, now),
+        Stage::Browser(view) => render_browser(state, view, frame, inner, theme, tick, now),
         _ => {
             let lines = form_lines(state, theme, tick);
             frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
@@ -165,6 +170,7 @@ fn form_lines<'a>(state: &'a mut State, theme: &Theme, tick: u64) -> Vec<Line<'a
             Step::Stored => " Looking for a saved session…",
             Step::Discover => " Discovering the sign-in method…",
             Step::DeviceCode => " Requesting a device code…",
+            Step::BrowserLink => " Preparing the browser sign-in…",
         }),
         Stage::Connecting => Some(" Connecting: session, schema, account…"),
         _ => None,
@@ -327,13 +333,6 @@ fn render_device(
             .build(),
         code,
     );
-    let elapsed = now.saturating_duration_since(view.issued);
-    let remaining = view.lifetime.saturating_sub(elapsed).as_secs();
-    let ratio = if view.lifetime.is_zero() {
-        0.0
-    } else {
-        (remaining as f64 / view.lifetime.as_secs_f64()).clamp(0.0, 1.0)
-    };
     let mut lines = vec![Line::styled(grant.user_code.clone(), theme.title()).centered()];
     if let Some(complete) = &grant.verification_uri_complete {
         lines.push(Line::from(vec![
@@ -354,6 +353,90 @@ fn render_device(
     ])
     .areas(rest);
     frame.render_widget(Paragraph::new(lines), info);
+    render_countdown(
+        frame,
+        gauge,
+        theme,
+        view.issued,
+        view.lifetime,
+        now,
+        "  Code expires in ",
+    );
+    frame.render_widget(
+        Paragraph::new(mark_line(theme, "  ! ", theme.warn, PHISHING)).wrap(Wrap { trim: false }),
+        warn,
+    );
+}
+
+fn render_browser(
+    state: &State,
+    view: &BrowserView,
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    tick: u64,
+    now: Instant,
+) {
+    let [info, gauge, hint] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(1),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(vec![
+                Span::styled("  Server    ", theme.muted()),
+                Span::styled(state.url.value(), theme.text()),
+            ]),
+            Line::from(vec![
+                Span::styled("  ", theme.text()),
+                Span::styled(spinner::frame(tick), Style::new().fg(theme.warn)),
+                Span::styled(" Waiting for the browser", theme.text()),
+            ]),
+            Line::raw(""),
+            Line::styled(BROWSER_HINT, theme.text()),
+            Line::styled(
+                view.link.as_str(),
+                Style::new()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::UNDERLINED),
+            ),
+        ])
+        .wrap(Wrap { trim: false }),
+        info,
+    );
+    render_countdown(
+        frame,
+        gauge,
+        theme,
+        view.issued,
+        view.lifetime,
+        now,
+        "  Sign-in expires in ",
+    );
+    frame.render_widget(
+        Paragraph::new(Line::styled(PASTE_HINT, theme.muted())).wrap(Wrap { trim: false }),
+        hint,
+    );
+}
+
+fn render_countdown(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    issued: Instant,
+    lifetime: Duration,
+    now: Instant,
+    label: &'static str,
+) {
+    let elapsed = now.saturating_duration_since(issued);
+    let remaining = lifetime.saturating_sub(elapsed).as_secs();
+    let ratio = if lifetime.is_zero() {
+        0.0
+    } else {
+        (remaining as f64 / lifetime.as_secs_f64()).clamp(0.0, 1.0)
+    };
     let color = if ratio > 0.25 { theme.ok } else { theme.warn };
     let mut countdown = String::with_capacity(8);
     let _ = write!(
@@ -366,18 +449,14 @@ fn render_device(
         LineGauge::default()
             .ratio(ratio)
             .label(Line::from(vec![
-                Span::styled("  Code expires in ", theme.muted()),
+                Span::styled(label, theme.muted()),
                 Span::styled(countdown, theme.title()),
             ]))
             .filled_symbol("━")
             .unfilled_symbol("─")
             .filled_style(Style::new().fg(color))
             .unfilled_style(Style::new().fg(theme.border)),
-        gauge,
-    );
-    frame.render_widget(
-        Paragraph::new(mark_line(theme, "  ! ", theme.warn, PHISHING)).wrap(Wrap { trim: false }),
-        warn,
+        area,
     );
 }
 

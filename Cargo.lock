@@ -2555,6 +2555,7 @@ dependencies = [
  "is-terminal",
  "log",
  "malevich",
+ "memchr",
  "percent-encoding",
  "qrcode",
  "ratatui",

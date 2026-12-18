@@ -5,7 +5,7 @@
  */
 
 use crate::auth::token::OAuthErrorBody;
-use crate::auth::{AuthError, DEVICE_CODE_GRANT, STALWART_SCOPE};
+use crate::auth::{AUTHORIZATION_CODE_GRANT, AuthError, DEVICE_CODE_GRANT, STALWART_SCOPE};
 use crate::error::Result;
 use crate::jmap::http::HttpClient;
 use serde::{Deserialize, Serialize};
@@ -28,7 +28,7 @@ struct Registered {
     client_id: String,
 }
 
-pub fn register_device_client(
+pub fn register_client(
     http: &HttpClient,
     registration_endpoint: &str,
     client_name: &str,
@@ -36,7 +36,7 @@ pub fn register_device_client(
     let body = serde_json::to_vec(&Registration {
         client_name,
         redirect_uris: [LOOPBACK_REDIRECT],
-        grant_types: ["authorization_code", "refresh_token", DEVICE_CODE_GRANT],
+        grant_types: [AUTHORIZATION_CODE_GRANT, "refresh_token", DEVICE_CODE_GRANT],
         response_types: ["code"],
         token_endpoint_auth_method: "none",
         scope: STALWART_SCOPE,

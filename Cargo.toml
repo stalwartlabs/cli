@@ -29,6 +29,7 @@ indexmap = { version = "2", features = ["serde"] }
 is-terminal = "0.4.17"
 log = "0.4"
 percent-encoding = "2"
+memchr = "2.8"
 malevich = { version = "=1.25.0", default-features = false, features = ["ratatui"] }
 encodify = "1.0"
 reqwest = { version = "0.13.2", default-features = false, features = ["blocking", "rustls", "json"] }

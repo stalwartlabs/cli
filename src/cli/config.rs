@@ -175,7 +175,7 @@ fn resolve_auth(args: &GlobalArgs, url: &str, tls: TlsVerify) -> Result<Credenti
         return Ok(credential);
     }
     match device_attempt(pref, &io::stderr()) {
-        Some(pref) => login::device_login(url, tls, args.client_id.as_deref(), pref),
+        Some(pref) => login::oauth_login(url, tls, args.client_id.as_deref(), pref),
         None => Err(Error::MissingCredentials),
     }
 }

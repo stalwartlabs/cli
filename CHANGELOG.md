@@ -4,6 +4,9 @@ All notable changes to this project will be documented in this file. This projec
 
 ## [2.0.2] - Unreleased
 
+### Changed
+- OAuth sign-in with the CLI's own client opens the server's sign-in page in the browser (authorization code with PKCE on a local loopback address) instead of showing a device code; pasting the address the browser shows also completes it when the browser runs on another machine. `--client-id` and external identity providers keep the device code.
+
 ### Fixed
 - HTTP errors include the server's problem type and detail, or an excerpt of the response body.
 

@@ -5,7 +5,7 @@
  */
 
 use crate::auth::device::DeviceGrant;
-use crate::auth::login::{AuthPreference, BasicReason, is_dcr_refusal};
+use crate::auth::login::{AuthPreference, BasicReason, Flow, Grant, is_dcr_refusal};
 use crate::auth::store::StoredSession;
 use crate::cli::args::AuthMethod;
 use crate::error::Error;
@@ -22,6 +22,7 @@ use crate::tui::widgets::input::Input;
 use crate::tui::widgets::spinner;
 use crate::tui::{Launch, StaticAuth};
 use ratatui::crossterm::event::KeyCode;
+use std::sync::mpsc::{self, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
 mod view;
@@ -41,7 +42,7 @@ pub enum Action {
 }
 
 const MFA_HINT: &str =
-    ". Two-factor accounts sign in with the device code (^b), an app password or an API key.";
+    ". Two-factor accounts sign in through OAuth (^b), an app password or an API key.";
 
 keys! { pub INPUT_KEYS, pub INPUT_HINTS: Action;
     "⏎" Confirm "continue" true [code(KeyCode::Enter)],
@@ -55,13 +56,20 @@ keys! { pub BASIC_KEYS, pub BASIC_HINTS: Action;
     "⏎" Confirm "sign in" true [code(KeyCode::Enter)],
     "tab" NextField "next field" true [code(KeyCode::Tab), code(KeyCode::Down)],
     "S-tab" PrevField "previous field" false [shifted(KeyCode::BackTab), code(KeyCode::Up)],
-    "^b" Device "try device code again" true [ctrl('b')],
+    "^b" Device "try OAuth sign-in again" true [ctrl('b')],
     "esc" Back "back" true [code(KeyCode::Esc)],
 }
 
 keys! { pub DEVICE_KEYS, pub DEVICE_HINTS: Action;
     "o" Open "open in browser" true [key('o')],
     "c" Copy "copy code" true [key('c')],
+    "b" Basic "use a password" true [key('b')],
+    "esc" Back "cancel" true [code(KeyCode::Esc)],
+}
+
+keys! { pub BROWSER_KEYS, pub BROWSER_HINTS: Action;
+    "o" Open "open in browser" true [key('o')],
+    "c" Copy "copy link" true [key('c')],
     "b" Basic "use a password" true [key('b')],
     "esc" Back "cancel" true [code(KeyCode::Esc)],
 }
@@ -82,12 +90,14 @@ pub enum Step {
     Stored,
     Discover,
     DeviceCode,
+    BrowserLink,
 }
 
 pub enum Stage {
     Input,
     Discovering { step: Step },
     Device(Box<DeviceView>),
+    Browser(Box<BrowserView>),
     Basic,
     Connecting,
 }
@@ -97,6 +107,14 @@ pub struct DeviceView {
     pub issued: Instant,
     pub lifetime: Duration,
     cancel: Cancel,
+}
+
+pub struct BrowserView {
+    pub link: HttpUrl,
+    pub issued: Instant,
+    pub lifetime: Duration,
+    cancel: Cancel,
+    pasted: Sender<String>,
 }
 
 pub struct State {
@@ -184,15 +202,16 @@ impl State {
 
     pub fn deadline(&self, now: Instant) -> Option<Instant> {
         match self.stage {
-            Stage::Connecting | Stage::Discovering { .. } | Stage::Device(_) => {
-                Some(now + spinner::FRAME)
-            }
+            Stage::Connecting
+            | Stage::Discovering { .. }
+            | Stage::Device(_)
+            | Stage::Browser(_) => Some(now + spinner::FRAME),
             Stage::Input | Stage::Basic => None,
         }
     }
 
     fn fail(&mut self, error: &Error) {
-        self.cancel_device();
+        self.cancel_wait();
         let mut text = error.to_string();
         if matches!(error, Error::MfaRequired) {
             text.push_str(MFA_HINT);
@@ -205,14 +224,16 @@ impl State {
         };
     }
 
-    fn cancel_device(&mut self) {
-        if let Stage::Device(view) = &self.stage {
-            view.cancel.cancel();
+    fn cancel_wait(&mut self) {
+        match &self.stage {
+            Stage::Device(view) => view.cancel.cancel(),
+            Stage::Browser(view) => view.cancel.cancel(),
+            _ => {}
         }
     }
 
     fn enter_basic(&mut self, reason: BasicReason) {
-        self.cancel_device();
+        self.cancel_wait();
         self.reason = Some(reason);
         self.stage = Stage::Basic;
         self.field = if self.account.is_empty() {
@@ -348,8 +369,8 @@ fn connect(state: &mut State, cx: &mut LoginCx<'_>, login: Login) {
     );
 }
 
-fn device_wait(state: &mut State, cx: &mut LoginCx<'_>, output: AuthOutput) {
-    let AuthOutput::DeviceStarted(result) = output else {
+fn started(state: &mut State, cx: &mut LoginCx<'_>, output: AuthOutput) {
+    let AuthOutput::Started(result) = output else {
         return;
     };
     let (plan, flow) = match result {
@@ -363,29 +384,57 @@ fn device_wait(state: &mut State, cx: &mut LoginCx<'_>, output: AuthOutput) {
     let Some(target) = target(state, cx) else {
         return;
     };
-    let lifetime = flow
-        .grant
-        .expires_at
-        .duration_since(SystemTime::now())
-        .unwrap_or_default();
+    let account = account(state).unwrap_or_default();
     let cancel = Cancel::default();
-    state.stage = Stage::Device(Box::new(DeviceView {
-        grant: flow.grant.clone(),
-        issued: cx.now,
-        lifetime,
-        cancel: cancel.clone(),
-    }));
+    let job = match flow {
+        Flow::Device(flow) => {
+            state.stage = Stage::Device(Box::new(DeviceView {
+                grant: flow.grant.clone(),
+                issued: cx.now,
+                lifetime: remaining(flow.grant.expires_at),
+                cancel: cancel.clone(),
+            }));
+            AuthJob::DeviceWait {
+                target,
+                plan,
+                flow,
+                account,
+                cancel,
+            }
+        }
+        Flow::Code(flow) => {
+            let Some(link) = HttpUrl::parse(&flow.authorize_url) else {
+                state.error = Some("the server sent a non-web sign-in link".into());
+                state.stage = Stage::Input;
+                return;
+            };
+            let (pasted, receiver) = mpsc::channel();
+            cx.fx.push(Effect::OpenUrl(link.clone()));
+            state.stage = Stage::Browser(Box::new(BrowserView {
+                link,
+                issued: cx.now,
+                lifetime: remaining(flow.expires_at),
+                cancel: cancel.clone(),
+                pasted,
+            }));
+            AuthJob::CodeWait {
+                target,
+                plan,
+                flow,
+                account,
+                cancel,
+                pasted: receiver,
+            }
+        }
+    };
     let ticket = cx.slots.start(Slot::Auth);
-    cx.fx.spawn(
-        ticket,
-        Job::Auth(AuthJob::DeviceWait {
-            target,
-            plan,
-            flow,
-            account: account(state).unwrap_or_default(),
-            cancel,
-        }),
-    );
+    cx.fx.spawn(ticket, Job::Auth(job));
+}
+
+fn remaining(expires_at: SystemTime) -> Duration {
+    expires_at
+        .duration_since(SystemTime::now())
+        .unwrap_or_default()
 }
 
 fn planned(state: &mut State, cx: &mut LoginCx<'_>, result: Result<Planned, Box<Error>>) {
@@ -393,16 +442,15 @@ fn planned(state: &mut State, cx: &mut LoginCx<'_>, result: Result<Planned, Box<
         Ok(Planned::Nothing) => state.stage = Stage::Input,
         Ok(Planned::Stored(session)) => connect_session(state, cx, session),
         Ok(Planned::Basic(reason)) => state.enter_basic(reason),
-        Ok(Planned::Device(plan)) => {
+        Ok(Planned::OAuth(plan)) => {
             let Some(target) = target(state, cx) else {
                 return;
             };
-            spawn_auth(
-                state,
-                cx,
-                AuthJob::DeviceStart { target, plan },
-                Step::DeviceCode,
-            );
+            let step = match plan.grant {
+                Grant::Device(_) => Step::DeviceCode,
+                Grant::Code(_) => Step::BrowserLink,
+            };
+            spawn_auth(state, cx, AuthJob::Start { target, plan }, step);
         }
         Err(error) => state.fail(&error),
     }
@@ -438,7 +486,31 @@ fn device_action(state: &mut State, cx: &mut LoginCx<'_>, action: Action) {
         }
         Action::Back => {
             cx.slots.bump(&Slot::Auth);
-            state.cancel_device();
+            state.cancel_wait();
+            state.stage = Stage::Input;
+        }
+        _ => {}
+    }
+}
+
+fn browser_action(state: &mut State, cx: &mut LoginCx<'_>, action: Action) {
+    let Stage::Browser(view) = &state.stage else {
+        return;
+    };
+    match action {
+        Action::Open => cx.fx.push(Effect::OpenUrl(view.link.clone())),
+        Action::Copy => {
+            cx.fx.push(Effect::Copy(view.link.as_str().into()));
+            cx.flash
+                .set(Level::Ok, "link copied to the clipboard", cx.now);
+        }
+        Action::Basic => {
+            cx.slots.bump(&Slot::Auth);
+            state.enter_basic(BasicReason::Preferred);
+        }
+        Action::Back => {
+            cx.slots.bump(&Slot::Auth);
+            state.cancel_wait();
             state.stage = Stage::Input;
         }
         _ => {}
@@ -450,6 +522,7 @@ pub fn context(state: &State) -> Context {
         Stage::Input => Context::LoginInput,
         Stage::Basic => Context::LoginBasic,
         Stage::Device(_) => Context::LoginDevice,
+        Stage::Browser(_) => Context::LoginBrowser,
         Stage::Discovering { .. } | Stage::Connecting => Context::Login,
     }
 }
@@ -459,6 +532,7 @@ pub fn keys(state: &State) -> &'static [Binding<Action>] {
         Stage::Input => INPUT_KEYS,
         Stage::Basic => BASIC_KEYS,
         Stage::Device(_) => DEVICE_KEYS,
+        Stage::Browser(_) => BROWSER_KEYS,
         Stage::Discovering { .. } | Stage::Connecting => KEYS,
     }
 }
@@ -469,14 +543,18 @@ pub fn update(state: &mut State, cx: &mut LoginCx<'_>, msg: ScreenMsg<'_, Action
         ScreenMsg::Text(key) if matches!(state.stage, Stage::Input | Stage::Basic) => {
             state.input().handle(key);
         }
-        ScreenMsg::Paste(text) if matches!(state.stage, Stage::Input | Stage::Basic) => {
-            state.input().paste(text)
-        }
+        ScreenMsg::Paste(text) => match &state.stage {
+            Stage::Input | Stage::Basic => state.input().paste(text),
+            Stage::Browser(view) => {
+                let _ = view.pasted.send(text.to_string());
+            }
+            _ => {}
+        },
         ScreenMsg::Done(JobOutput::Auth(AuthOutput::Planned(result))) => planned(state, cx, result),
-        ScreenMsg::Done(JobOutput::Auth(output @ AuthOutput::DeviceStarted(_))) => {
-            device_wait(state, cx, output)
+        ScreenMsg::Done(JobOutput::Auth(output @ AuthOutput::Started(_))) => {
+            started(state, cx, output)
         }
-        ScreenMsg::Done(JobOutput::Auth(AuthOutput::DeviceDone(result))) => match result {
+        ScreenMsg::Done(JobOutput::Auth(AuthOutput::SignedIn(result))) => match result {
             Ok(Some(session)) => connect_session(state, cx, session),
             Ok(None) => {}
             Err(error) => state.fail(&error),
@@ -524,6 +602,7 @@ fn key_action(state: &mut State, cx: &mut LoginCx<'_>, action: Action) {
             discover(state, cx, AuthPreference::Device);
         }
         (Stage::Device(_), action) => device_action(state, cx, action),
+        (Stage::Browser(_), action) => browser_action(state, cx, action),
         (Stage::Discovering { .. }, Action::Back) => {
             cx.slots.bump(&Slot::Auth);
             state.stage = Stage::Input;

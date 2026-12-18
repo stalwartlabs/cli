@@ -24,6 +24,7 @@ const LOCK_SUFFIX: &str = ".lock";
 pub enum LoginMethod {
     Device,
     ExternalDevice,
+    AuthorizationCode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

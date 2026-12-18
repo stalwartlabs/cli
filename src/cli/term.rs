@@ -7,6 +7,8 @@
 use std::fmt::{self, Display, Formatter, Write};
 use std::io;
 use std::iter::repeat_n;
+use std::process::{Command, Stdio};
+use std::thread;
 
 use crate::error::Result;
 use crate::schema::expression::{Expression, KEYWORD_WIDTH};
@@ -386,6 +388,28 @@ impl Ansi {
             Style::Badge(Color::Named(NamedColor::White)) => "\x1b[37m",
         })
     }
+}
+
+pub fn open_url(url: &str) -> io::Result<()> {
+    let mut command = if cfg!(target_os = "macos") {
+        Command::new("open")
+    } else if cfg!(windows) {
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
+        command
+    } else {
+        Command::new("xdg-open")
+    };
+    let mut child = command
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    thread::Builder::new()
+        .name("open-url".into())
+        .spawn(move || child.wait())
+        .map(drop)
 }
 
 #[cfg(all(test, stalwart_cli_tests))]

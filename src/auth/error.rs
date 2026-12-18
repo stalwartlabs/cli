@@ -10,7 +10,7 @@ pub enum AuthError {
     DiscoveryFailed(u16),
     #[error("client registration refused: {0}")]
     RegistrationRefused(String),
-    #[error("the OAuth client is not allowed to use the device flow")]
+    #[error("the OAuth client is not allowed to use this sign-in flow")]
     UnauthorizedClient,
     #[error("the OAuth client is unknown to the server")]
     InvalidClient,
@@ -24,6 +24,8 @@ pub enum AuthError {
     IssuerMismatch { expected: String, got: String },
     #[error("the identity provider does not support the device flow")]
     NoDeviceEndpoint,
+    #[error("the pasted address is not the reply to this sign-in")]
+    UnknownReply,
     #[error("an OAuth client id registered with the identity provider is required")]
     MissingClientId,
     #[error("OAuth error: {error}{}", description.as_deref().map(|d| format!(" ({d})")).unwrap_or_default())]

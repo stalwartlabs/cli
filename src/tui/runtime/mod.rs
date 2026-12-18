@@ -4,18 +4,19 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
+use crate::cli::term::open_url;
 use crate::error::Result;
 use crate::jmap::sse::StreamClient;
 use crate::tui::app::App;
 use crate::tui::exec::{Cancel, Executor};
-use crate::tui::msg::{Effect, Effects, External, HttpUrl, Msg, StreamEvent, StreamId, StreamSpec};
+use crate::tui::msg::{Effect, Effects, External, Msg, StreamEvent, StreamId, StreamSpec};
 use crate::tui::term::TerminalGuard;
 use crate::tui::theme::Level;
 use encodify::base64::STANDARD;
 use ratatui::crossterm::event::{self, Event, KeyEventKind};
 use std::io::{self, Write};
 use std::panic::{self, AssertUnwindSafe};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -219,7 +220,7 @@ impl Runtime {
                         .send(Msg::Resumed(ticket, outcome.err().map(Box::new)));
                 }
                 Effect::OpenUrl(url) => {
-                    if let Err(error) = open_url(&url) {
+                    if let Err(error) = open_url(url.as_str()) {
                         app.open_failed(&url, &error, Instant::now());
                     }
                 }
@@ -300,28 +301,6 @@ fn run_editor(path: &std::path::Path) -> io::Result<()> {
     } else {
         Err(io::Error::other(format!("{program} exited with {status}")))
     }
-}
-
-fn open_url(url: &HttpUrl) -> io::Result<()> {
-    let mut command = if cfg!(target_os = "macos") {
-        Command::new("open")
-    } else if cfg!(windows) {
-        let mut command = Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    } else {
-        Command::new("xdg-open")
-    };
-    let mut child = command
-        .arg(url.as_str())
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()?;
-    thread::Builder::new()
-        .name("tui-open".into())
-        .spawn(move || child.wait())
-        .map(drop)
 }
 
 #[cfg(all(test, stalwart_cli_tests))]

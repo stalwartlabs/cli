@@ -4,7 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only OR LicenseRef-SEL
  */
 
-use crate::auth::{AuthError, DEVICE_CODE_GRANT};
+use crate::auth::code::CodeEndpoints;
+use crate::auth::{AUTHORIZATION_CODE_GRANT, AuthError, DEVICE_CODE_GRANT, PKCE_METHOD};
 use crate::error::Result;
 use crate::jmap::http::{HttpClient, is_absolute};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
@@ -19,6 +20,8 @@ pub struct Metadata {
     #[serde(default)]
     pub issuer: Option<String>,
     #[serde(default)]
+    pub authorization_endpoint: Option<String>,
+    #[serde(default)]
     pub token_endpoint: Option<String>,
     #[serde(default)]
     pub device_authorization_endpoint: Option<String>,
@@ -30,6 +33,10 @@ pub struct Metadata {
     pub scopes_supported: Vec<String>,
     #[serde(default)]
     pub grant_types_supported: Option<Vec<String>>,
+    #[serde(default)]
+    pub code_challenge_methods_supported: Vec<String>,
+    #[serde(default)]
+    pub authorization_response_iss_parameter_supported: bool,
     #[serde(default)]
     pub stalwart_required_scopes: Vec<String>,
     #[serde(default)]
@@ -123,6 +130,7 @@ impl Metadata {
 
     fn resolved(mut self, http: &HttpClient) -> Self {
         for endpoint in [
+            &mut self.authorization_endpoint,
             &mut self.token_endpoint,
             &mut self.device_authorization_endpoint,
             &mut self.registration_endpoint,
@@ -137,18 +145,39 @@ impl Metadata {
     }
 
     pub fn device_endpoints(&self) -> Option<DeviceEndpoints> {
-        let grants_device = self
-            .grant_types_supported
-            .as_ref()
-            .is_none_or(|grants| grants.iter().any(|g| g == DEVICE_CODE_GRANT));
         Some(DeviceEndpoints {
             device: self
                 .device_authorization_endpoint
                 .clone()
-                .filter(|_| grants_device)?,
+                .filter(|_| self.supports_grant(DEVICE_CODE_GRANT))?,
             token: self.token_endpoint.clone()?,
             revocation: self.revocation_endpoint.clone(),
         })
+    }
+
+    pub fn code_endpoints(&self) -> Option<CodeEndpoints> {
+        if !self.supports_grant(AUTHORIZATION_CODE_GRANT)
+            || !self
+                .code_challenge_methods_supported
+                .iter()
+                .any(|method| method == PKCE_METHOD)
+        {
+            return None;
+        }
+        Some(CodeEndpoints {
+            authorization: self.authorization_endpoint.clone()?,
+            token: self.token_endpoint.clone()?,
+            revocation: self.revocation_endpoint.clone(),
+            issuer: self.issuer.clone().filter(|issuer| {
+                !issuer.is_empty() && self.authorization_response_iss_parameter_supported
+            }),
+        })
+    }
+
+    fn supports_grant(&self, grant: &str) -> bool {
+        self.grant_types_supported
+            .as_ref()
+            .is_none_or(|grants| grants.iter().any(|g| g == grant))
     }
 
     pub fn supports_scope(&self, scope: &str) -> bool {
